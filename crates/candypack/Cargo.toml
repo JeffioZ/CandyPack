@@ -1,0 +1,21 @@
+[package]
+name = "candypack"
+description = "Ultra-compact, zero-monomorphization-bloat TOML + JSON reflection serialization library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["derive", "json", "toml"]
+derive = ["dep:candypack-derive"]
+json = []
+toml = []
+toml-datetime = ["toml"]
+io = []
+
+[dependencies]
+candypack-derive = { workspace = true, optional = true }

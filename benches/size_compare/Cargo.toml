@@ -1,0 +1,26 @@
+[package]
+name = "size-compare"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "bench-candypack"
+path = "src/bin_candypack.rs"
+
+[[bin]]
+name = "bench-serde"
+path = "src/bin_serde.rs"
+
+[dependencies]
+candypack = { path = "../../crates/candypack" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

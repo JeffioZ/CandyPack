@@ -5,7 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
+readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
@@ -19,3 +21,6 @@ io = []
 
 [dependencies]
 candypack-derive = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true

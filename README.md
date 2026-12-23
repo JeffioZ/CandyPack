@@ -1,6 +1,6 @@
 # CandyPack
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](https://github.com/JeffioZ/CandyPack/blob/master/README.zh-CN.md)
 
 Ultra-compact, zero-monomorphization-bloat **TOML 1.0 + JSON (RFC 8259)** reflection serialization library for Rust.
 
@@ -8,7 +8,7 @@ Part of the **Candy** lightweight tooling family (alongside `CandyKit` and `Cand
 
 ## Highlights
 
-- **Zero monomorphization bloat**: `#[derive(CandyPack)]` generates only a compact static metadata table (`TypeDesc` / `StructDesc` / `EnumDesc`)—one shared JSON engine and one shared TOML engine serve all your types in $O(1)$ `.text` size.
+- **Zero monomorphization bloat**: `#[derive(CandyPack)]` generates only a compact static metadata table (`TypeDesc` / `StructDesc` / `EnumDesc`)—one shared JSON engine and one shared TOML engine serve all your types in `O(1)` `.text` size.
 - **Zero runtime dependencies & zero-`syn` derive macro**: `candypack-derive` parses tokens directly with `proc_macro` only.
 - **100% safe format engines**: All `unsafe` pointer/memory logic is confined to `candypack::reflect` (`PtrConst`/`PtrMut`/`PtrUninit` + `Peek`/`Slot`), while `json`, `toml`, and `convert` enforce `#![forbid(unsafe_code)]`.
 - **Dual Drop-safe deserialization**: Zero-allocation `Default` fast overwrite path + `MaybeUninit` bitmask `DropGuard` for non-`Default` structs, plus layout-independent enum bridges.
@@ -24,6 +24,11 @@ Part of the **Candy** lightweight tooling family (alongside `CandyKit` and `Cand
 | `bench-candypack.exe` (`candypack`) | **`282,624 B` (`276.0 KiB`)** | **`-265.5 KiB` (`-49.0%`)** |
 
 ## Quick Start
+
+```toml
+[dependencies]
+candypack = "1"
+```
 
 ```rust
 use candypack::{CandyPack, json, toml};

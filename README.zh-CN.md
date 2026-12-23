@@ -1,5 +1,7 @@
 # CandyPack
 
+[English](README.md) | 简体中文
+
 面向 Rust 单文件桌面工具、CLI 和 WebAssembly 的轻量级 TOML 1.0 + JSON（RFC 8259）反射序列化库。
 
 ## 核心特点

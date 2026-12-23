@@ -1,5 +1,7 @@
 # CandyPack
 
+English | [简体中文](README.zh-CN.md)
+
 Ultra-compact, zero-monomorphization-bloat **TOML 1.0 + JSON (RFC 8259)** reflection serialization library for Rust.
 
 Part of the **Candy** lightweight tooling family (alongside `CandyKit` and `CandyTick`), engineered specifically for single-file desktop utilities, CLI tools, and WebAssembly where binary size and compile speed matter.

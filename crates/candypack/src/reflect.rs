@@ -793,6 +793,80 @@ impl<'a> Slot<'a> {
         Ok(())
     }
 
+    pub fn write_i128(self, v: i128) -> Result<()> {
+        if let Ok(i) = i64::try_from(v) {
+            return self.write_i64(i);
+        }
+        let name = self.desc.name;
+        let range_err = || {
+            Error::new(
+                ErrorKind::OutOfRange,
+                format!("numeric value out of range for {name}"),
+            )
+        };
+        unsafe {
+            match self.desc.kind {
+                TypeKind::I128 => self.write_typed(v),
+                TypeKind::U128 => {
+                    let x = u128::try_from(v).map_err(|_| range_err())?;
+                    self.write_typed(x);
+                }
+                TypeKind::F32 => self.write_typed(v as f32),
+                TypeKind::F64 => self.write_typed(v as f64),
+                TypeKind::Value => self.write_typed(Value::Float(v as f64)),
+                TypeKind::I8
+                | TypeKind::I16
+                | TypeKind::I32
+                | TypeKind::I64
+                | TypeKind::Isize
+                | TypeKind::U8
+                | TypeKind::U16
+                | TypeKind::U32
+                | TypeKind::U64
+                | TypeKind::Usize => return Err(range_err()),
+                _ => return Err(self.type_err("128-bit integer")),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_u128(self, v: u128) -> Result<()> {
+        if let Ok(u) = u64::try_from(v) {
+            return self.write_u64(u);
+        }
+        let name = self.desc.name;
+        let range_err = || {
+            Error::new(
+                ErrorKind::OutOfRange,
+                format!("numeric value out of range for {name}"),
+            )
+        };
+        unsafe {
+            match self.desc.kind {
+                TypeKind::U128 => self.write_typed(v),
+                TypeKind::I128 => {
+                    let x = i128::try_from(v).map_err(|_| range_err())?;
+                    self.write_typed(x);
+                }
+                TypeKind::F32 => self.write_typed(v as f32),
+                TypeKind::F64 => self.write_typed(v as f64),
+                TypeKind::Value => self.write_typed(Value::Float(v as f64)),
+                TypeKind::I8
+                | TypeKind::I16
+                | TypeKind::I32
+                | TypeKind::I64
+                | TypeKind::Isize
+                | TypeKind::U8
+                | TypeKind::U16
+                | TypeKind::U32
+                | TypeKind::U64
+                | TypeKind::Usize => return Err(range_err()),
+                _ => return Err(self.type_err("128-bit unsigned integer")),
+            }
+        }
+        Ok(())
+    }
+
     pub fn write_f64(self, v: f64) -> Result<()> {
         unsafe {
             match self.desc.kind {
@@ -949,6 +1023,35 @@ impl<'a> Slot<'a> {
         unsafe { unpack(variant_idx, payload, u) }
     }
 
+    /// Tries candidate variants in order for `#[pack(untagged)]` enums.
+    ///
+    /// Safe because `unpack_variant` writes into the slot only after payload
+    /// deserialization succeeds, leaving the slot uninitialized on `Err`.
+    pub fn write_enum_untagged(
+        self,
+        mut next_candidate: impl FnMut(usize) -> Option<Value>,
+    ) -> Result<()> {
+        let TypeKind::Enum(ed) = self.desc.kind else {
+            return Err(self.type_err("enum"));
+        };
+        let unpack = ed
+            .unpack_variant
+            .ok_or_else(|| Error::new(ErrorKind::UnsupportedValue, "enum is not Unpack"))?;
+        let u = self.into_uninit();
+        let raw = u.ptr;
+        for idx in 0..ed.variants.len() {
+            if let Some(payload) = next_candidate(idx) {
+                if unsafe { unpack(idx, payload, PtrUninit::from_raw(raw)) }.is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        Err(Error::new(
+            ErrorKind::TypeMismatch,
+            "data did not match any variant of untagged enum",
+        ))
+    }
+
     /// Drives struct deserialization using either the zero-overhead `Default` path or the
     /// `MaybeUninit` + bitmask `DropGuard` path.
     pub fn write_struct(self, f: impl FnOnce(&mut StructWriter<'_>) -> Result<()>) -> Result<()> {
@@ -957,57 +1060,33 @@ impl<'a> Slot<'a> {
         };
         let use_default =
             (sd.flags & STRUCT_HAS_DEFAULT) != 0 && self.desc.default_in_place.is_some();
-        if use_default {
-            let drop_fn = self.desc.drop_in_place;
-            let def_fn = self.desc.default_in_place;
-            let u = self.into_uninit();
-            let raw = u.ptr;
+        let def_fn = self.desc.default_in_place;
+        let u = self.into_uninit();
+        let raw = u.ptr;
+        let init_mask = if use_default {
             unsafe {
                 (def_fn.unwrap_unchecked())(u);
-                let mut guard = InitDropGuard {
-                    ptr: raw,
-                    drop_fn,
-                    active: true,
-                };
-                let mut writer = StructWriter {
-                    base: raw,
-                    sd,
-                    all_init: true,
-                    mask: FieldMask::new(sd.fields.len()),
-                    _marker: PhantomData,
-                };
-                f(&mut writer)?;
-                writer.apply_explicit_field_defaults();
-                guard.active = false;
             }
-            Ok(())
+            FieldMask::all_set(sd.fields.len())
         } else {
-            let u = self.into_uninit();
-            let raw = u.ptr;
-            let mut writer = StructWriter {
-                base: raw,
-                sd,
-                all_init: false,
-                mask: FieldMask::new(sd.fields.len()),
-                _marker: PhantomData,
-            };
-            let res = (|| -> Result<()> {
-                f(&mut writer)?;
-                writer.fill_missing_defaults()?;
-                Ok(())
-            })();
-            match res {
-                Ok(()) => {
-                    // Prevent Drop on writer from dropping now-complete fields.
-                    writer.all_init = true;
-                    Ok(())
-                }
-                Err(e) => {
-                    // `writer` drops here and cleans up every initialized field in `mask`.
-                    Err(e)
-                }
-            }
+            FieldMask::new(sd.fields.len())
+        };
+        let mut writer = StructWriter {
+            base: raw,
+            sd,
+            committed: false,
+            init_mask,
+            seen_mask: FieldMask::new(sd.fields.len()),
+            _marker: PhantomData,
+        };
+        f(&mut writer)?;
+        if use_default {
+            writer.apply_explicit_field_defaults();
+        } else {
+            writer.fill_missing_defaults()?;
         }
+        writer.committed = true;
+        Ok(())
     }
 
     fn type_err(&self, expected: &str) -> Error {
@@ -1046,6 +1125,24 @@ impl FieldMask {
             Self::Small(0)
         } else {
             Self::Large(vec![0; len.div_ceil(64)])
+        }
+    }
+
+    fn all_set(len: usize) -> Self {
+        if len == 0 {
+            Self::Small(0)
+        } else if len < 64 {
+            Self::Small((1u64 << len) - 1)
+        } else if len == 64 {
+            Self::Small(u64::MAX)
+        } else {
+            let full = len / 64;
+            let rem = len % 64;
+            let mut v = vec![u64::MAX; full];
+            if rem > 0 {
+                v.push((1u64 << rem) - 1);
+            }
+            Self::Large(v)
         }
     }
 
@@ -1096,16 +1193,17 @@ impl MapWriter<'_> {
 pub struct StructWriter<'a> {
     base: NonNull<u8>,
     sd: &'static StructDesc,
-    all_init: bool,
-    mask: FieldMask,
+    committed: bool,
+    init_mask: FieldMask,
+    seen_mask: FieldMask,
     _marker: PhantomData<&'a mut ()>,
 }
 
 impl Drop for StructWriter<'_> {
     fn drop(&mut self) {
-        if !self.all_init {
+        if !self.committed {
             for (idx, field) in self.sd.fields.iter().enumerate() {
-                if self.mask.is_set(idx) {
+                if self.init_mask.is_set(idx) {
                     let desc = (field.ty)();
                     unsafe {
                         let p = NonNull::new_unchecked(self.base.as_ptr().add(field.offset));
@@ -1137,81 +1235,80 @@ impl StructWriter<'_> {
     ) -> Result<()> {
         let field = &self.sd.fields[idx];
         let desc = (field.ty)();
-        let already_init = self.all_init || self.mask.is_set(idx);
         let p = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(field.offset)) };
-        let slot = Slot {
-            inner: if already_init {
-                SlotInner::Init(unsafe { PtrMut::from_raw(p) })
-            } else {
-                SlotInner::Uninit(unsafe { PtrUninit::from_raw(p) })
-            },
-            desc,
-        };
         if let Some(custom_de) = field.custom_de {
-            // Custom deserializer receives a `Value`.
+            // Custom deserializer receives a `Value`. Parse first so any parse error
+            // leaves the previously initialized field intact for Drop.
             let mut val = Value::Null;
             let val_slot = Slot {
                 inner: SlotInner::Init(PtrMut::new(&mut val)),
                 desc: Value::DESC,
             };
             f(val_slot)?;
-            let u = slot.into_uninit();
-            unsafe { custom_de(val, u)? };
-            self.mask.set(idx);
+            if self.init_mask.is_set(idx) {
+                self.init_mask.clear(idx);
+                unsafe { (desc.drop_in_place)(PtrMut::from_raw(p)) };
+            }
+            unsafe { custom_de(val, PtrUninit::from_raw(p))? };
+            self.init_mask.set(idx);
+            self.seen_mask.set(idx);
             return Ok(());
         }
-        // If `slot` was Init and `f` drops it before failing, we must avoid double-drop.
-        if already_init && !self.all_init {
-            // Drop old value cleanly now and clear bit until `f` succeeds so Drop never double-drops.
-            let u = slot.into_uninit();
-            self.mask.clear(idx);
-            let fresh = Slot {
-                inner: SlotInner::Uninit(u),
-                desc,
-            };
-            f(fresh)?;
-            self.mask.set(idx);
-            Ok(())
-        } else {
-            f(slot)?;
-            self.mask.set(idx);
-            Ok(())
+        // Always drop any previously initialized value and clear `init_mask` before
+        // handing an uninitialized slot to `f`, preventing double-drop on failure/unwind.
+        if self.init_mask.is_set(idx) {
+            self.init_mask.clear(idx);
+            unsafe { (desc.drop_in_place)(PtrMut::from_raw(p)) };
         }
+        let fresh = Slot {
+            inner: SlotInner::Uninit(unsafe { PtrUninit::from_raw(p) }),
+            desc,
+        };
+        f(fresh)?;
+        self.init_mask.set(idx);
+        self.seen_mask.set(idx);
+        Ok(())
     }
 
     /// Applies explicit `#[pack(default = "fn")]` overrides for fields omitted from input
     /// when the struct was initialized via `Default::default()`.
     fn apply_explicit_field_defaults(&mut self) {
         for (idx, field) in self.sd.fields.iter().enumerate() {
-            if self.mask.is_set(idx) {
+            if self.seen_mask.is_set(idx) {
                 continue;
             }
             if let Some(def_fn) = field.default_fn {
                 let desc = (field.ty)();
                 unsafe {
                     let p = NonNull::new_unchecked(self.base.as_ptr().add(field.offset));
-                    (desc.drop_in_place)(PtrMut::from_raw(p));
+                    if self.init_mask.is_set(idx) {
+                        self.init_mask.clear(idx);
+                        (desc.drop_in_place)(PtrMut::from_raw(p));
+                    }
                     def_fn(PtrUninit::from_raw(p));
                 }
-                self.mask.set(idx);
+                self.init_mask.set(idx);
+                self.seen_mask.set(idx);
             }
         }
     }
 
     fn fill_missing_defaults(&mut self) -> Result<()> {
         for (idx, field) in self.sd.fields.iter().enumerate() {
-            if self.mask.is_set(idx) {
+            if self.init_mask.is_set(idx) {
                 continue;
             }
             let desc = (field.ty)();
             let p = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(field.offset)) };
             if let Some(def_fn) = field.default_fn {
                 unsafe { def_fn(PtrUninit::from_raw(p)) };
-                self.mask.set(idx);
+                self.init_mask.set(idx);
+                self.seen_mask.set(idx);
             } else if (field.flags & (FIELD_HAS_DEFAULT | FIELD_SKIP_DE)) != 0 {
                 if let Some(type_def) = desc.default_in_place {
                     unsafe { type_def(PtrUninit::from_raw(p)) };
-                    self.mask.set(idx);
+                    self.init_mask.set(idx);
+                    self.seen_mask.set(idx);
                 } else {
                     return Err(Error::new(
                         ErrorKind::MissingField,
@@ -1221,7 +1318,8 @@ impl StructWriter<'_> {
             } else if matches!(desc.kind, TypeKind::Option(_)) {
                 if let TypeKind::Option(od) = desc.kind {
                     unsafe { (od.init_none)(PtrUninit::from_raw(p)) };
-                    self.mask.set(idx);
+                    self.init_mask.set(idx);
+                    self.seen_mask.set(idx);
                 }
             } else {
                 return Err(Error::new(
@@ -1236,6 +1334,10 @@ impl StructWriter<'_> {
 
 /// Top-level safe entry point for deserializing any `Unpack` type on the stack.
 pub fn unpack_root<T: Unpack>(f: impl FnOnce(Slot<'_>) -> Result<()>) -> Result<T> {
+    unpack_root_reflect(f)
+}
+
+fn unpack_root_reflect<T: Reflect>(f: impl FnOnce(Slot<'_>) -> Result<()>) -> Result<T> {
     let mut uninit = MaybeUninit::<T>::uninit();
     let slot = Slot {
         inner: SlotInner::Uninit(PtrUninit::new(&mut uninit)),
@@ -1243,6 +1345,31 @@ pub fn unpack_root<T: Unpack>(f: impl FnOnce(Slot<'_>) -> Result<()>) -> Result<
     };
     f(slot)?;
     Ok(unsafe { uninit.assume_init() })
+}
+
+#[doc(hidden)]
+pub fn __peek_to_value<T: Reflect>(val: &T) -> Result<Value> {
+    crate::convert::peek_to_value(Peek::new(val))
+}
+
+#[doc(hidden)]
+pub fn __value_to_typed<T: Reflect>(val: Value) -> Result<T> {
+    unpack_root_reflect(|slot| crate::convert::write_value_to_slot(val, slot))
+}
+
+#[doc(hidden)]
+pub fn __missing_field_or_none<T: Reflect>(field_name: &str) -> Result<T> {
+    if let TypeKind::Option(od) = T::DESC.kind {
+        let mut uninit = MaybeUninit::<T>::uninit();
+        unsafe {
+            (od.init_none)(PtrUninit::new(&mut uninit));
+            return Ok(uninit.assume_init());
+        }
+    }
+    Err(Error::new(
+        ErrorKind::MissingField,
+        format!("missing field `{field_name}`"),
+    ))
 }
 
 // ============================================================================
@@ -1866,3 +1993,79 @@ impl<A: Reflect, B: Reflect, C: Reflect> Reflect for (A, B, C) {
 }
 impl<A: Pack, B: Pack, C: Pack> Pack for (A, B, C) {}
 impl<A: Unpack, B: Unpack, C: Unpack> Unpack for (A, B, C) {}
+
+unsafe fn tuple4_for_each<A: Reflect, B: Reflect, C: Reflect, D: Reflect>(
+    ptr: PtrConst<'_>,
+    f: &mut dyn FnMut(Peek<'_>) -> Result<()>,
+) -> Result<()> {
+    let t = unsafe { ptr.as_ref::<(A, B, C, D)>() };
+    f(Peek::new(&t.0))?;
+    f(Peek::new(&t.1))?;
+    f(Peek::new(&t.2))?;
+    f(Peek::new(&t.3))
+}
+
+unsafe fn tuple4_init<A: Reflect, B: Reflect, C: Reflect, D: Reflect>(
+    ptr: PtrUninit<'_>,
+    f: &mut dyn FnMut(usize, Slot<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut a = MaybeUninit::<A>::uninit();
+    f(
+        0,
+        Slot {
+            inner: SlotInner::Uninit(PtrUninit::new(&mut a)),
+            desc: A::DESC,
+        },
+    )?;
+    let a = unsafe { a.assume_init() };
+    let mut b = MaybeUninit::<B>::uninit();
+    f(
+        1,
+        Slot {
+            inner: SlotInner::Uninit(PtrUninit::new(&mut b)),
+            desc: B::DESC,
+        },
+    )?;
+    let b = unsafe { b.assume_init() };
+    let mut c = MaybeUninit::<C>::uninit();
+    f(
+        2,
+        Slot {
+            inner: SlotInner::Uninit(PtrUninit::new(&mut c)),
+            desc: C::DESC,
+        },
+    )?;
+    let c = unsafe { c.assume_init() };
+    let mut d = MaybeUninit::<D>::uninit();
+    f(
+        3,
+        Slot {
+            inner: SlotInner::Uninit(PtrUninit::new(&mut d)),
+            desc: D::DESC,
+        },
+    )?;
+    let d = unsafe { d.assume_init() };
+    unsafe {
+        let _ = ptr.write((a, b, c, d));
+    }
+    Ok(())
+}
+
+impl<A: Reflect, B: Reflect, C: Reflect, D: Reflect> Reflect for (A, B, C, D) {
+    const DESC: &'static TypeDesc = const {
+        &TypeDesc {
+            name: "Tuple4",
+            size: mem::size_of::<(A, B, C, D)>(),
+            align: mem::align_of::<(A, B, C, D)>(),
+            kind: TypeKind::Tuple(&TupleDesc {
+                elems: &[desc_of::<A>, desc_of::<B>, desc_of::<C>, desc_of::<D>],
+                for_each: tuple4_for_each::<A, B, C, D>,
+                init_from: tuple4_init::<A, B, C, D>,
+            }),
+            default_in_place: None,
+            drop_in_place: drop_erased::<(A, B, C, D)>,
+        }
+    };
+}
+impl<A: Pack, B: Pack, C: Pack, D: Pack> Pack for (A, B, C, D) {}
+impl<A: Unpack, B: Unpack, C: Unpack, D: Unpack> Unpack for (A, B, C, D) {}

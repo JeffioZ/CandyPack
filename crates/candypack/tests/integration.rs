@@ -477,3 +477,158 @@ name = "second"
         ErrorKind::OutOfRange
     );
 }
+
+mod generic_with_helper {
+    use candypack::{Result, Value};
+
+    pub fn pack<T: candypack::Reflect>(v: &T) -> Result<Value> {
+        candypack::reflect::__peek_to_value(v)
+    }
+
+    pub fn unpack<T: candypack::Reflect>(v: Value) -> Result<T> {
+        candypack::reflect::__value_to_typed(v)
+    }
+}
+
+fn default_label() -> String {
+    "fallback".to_string()
+}
+
+#[derive(Debug, PartialEq, CandyPack)]
+struct GenericEnvelope<T> {
+    #[pack(default = "default_label")]
+    #[pack(skip_serializing_if = "String::is_empty")]
+    label: String,
+    #[pack(with = "generic_with_helper")]
+    payload: T,
+}
+
+#[derive(Debug, PartialEq, CandyPack)]
+#[pack(rename_all = "snake_case")]
+enum GenericResp<T> {
+    Ok(T),
+    ErrMsg {
+        #[pack(alias = "err_code")]
+        code: u32,
+        detail: Option<String>,
+        #[pack(skip)]
+        internal: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, CandyPack)]
+#[pack(untagged)]
+enum UntaggedMulti {
+    Small(u8),
+    Big(i64),
+    Alpha { a: i32 },
+    Beta { b: String },
+}
+
+#[derive(Debug, PartialEq, CandyPack)]
+struct BigIntsAndTuple {
+    quad: (i32, String, bool, u8),
+    neg_big: i128,
+    pos_big: u128,
+}
+
+#[test]
+fn v1_0_2_regression_suite() {
+    // 1. Generic struct with default_fn + skip_serializing_if + with
+    let g: GenericEnvelope<Vec<u32>> = json::from_str(r#"{"payload":[1,2,3]}"#).unwrap();
+    assert_eq!(g.label, "fallback");
+    assert_eq!(g.payload, vec![1, 2, 3]);
+    let g_empty = GenericEnvelope {
+        label: String::new(),
+        payload: 42u32,
+    };
+    assert_eq!(json::to_string(&g_empty).unwrap(), r#"{"payload":42}"#);
+
+    // 2. Generic enum + struct variant Option default + alias + skip
+    let r1 = GenericResp::Ok(vec!["a".to_string(), "b".to_string()]);
+    let r1_json = json::to_string(&r1).unwrap();
+    assert_eq!(
+        json::from_str::<GenericResp<Vec<String>>>(&r1_json).unwrap(),
+        r1
+    );
+
+    let r2: GenericResp<i32> = json::from_str(r#"{"err_msg":{"err_code":404}}"#).unwrap();
+    assert_eq!(
+        r2,
+        GenericResp::ErrMsg {
+            code: 404,
+            detail: None,
+            internal: false,
+        }
+    );
+
+    // 3. Untagged enum backtracking across same-shape variants
+    assert_eq!(
+        json::from_str::<UntaggedMulti>("7").unwrap(),
+        UntaggedMulti::Small(7)
+    );
+    assert_eq!(
+        json::from_str::<UntaggedMulti>("100000").unwrap(),
+        UntaggedMulti::Big(100000)
+    );
+    assert_eq!(
+        json::from_str::<UntaggedMulti>(r#"{"a":9}"#).unwrap(),
+        UntaggedMulti::Alpha { a: 9 }
+    );
+    assert_eq!(
+        json::from_str::<UntaggedMulti>(r#"{"b":"hi"}"#).unwrap(),
+        UntaggedMulti::Beta { b: "hi".into() }
+    );
+
+    // 4. json! macro with null and nested objects/arrays inside arrays
+    let jv = candypack::json!({
+        "empty": null,
+        "list": [null, {"k": 1}, [2, null, "x"]],
+    });
+    assert!(jv["empty"].is_null());
+    assert!(jv["list"][0].is_null());
+    assert_eq!(jv["list"][1]["k"].as_i64(), Some(1));
+    assert_eq!(jv["list"][2][2].as_str(), Some("x"));
+
+    // 5. TOML DEL (0x7F) round-trip
+    let mut del_tbl = Table::new();
+    del_tbl.insert("s".into(), Value::Str("a\x7fb".into()));
+    let del_toml = toml::to_string(&Value::Table(del_tbl.clone())).unwrap();
+    assert!(del_toml.contains("\\u007f"));
+    assert_eq!(
+        toml::from_str::<Value>(&del_toml).unwrap(),
+        Value::Table(del_tbl)
+    );
+
+    // 6. Zero-alloc JSON skip_value over deeply nested unknown fields
+    let with_unknown =
+        r#"{"unknown":{"a":[1,true,false,null,"esc\"\\\u0020\uD83D\uDE00"],"b":{}},"a":5}"#;
+    assert_eq!(
+        json::from_str::<UntaggedMulti>(with_unknown).unwrap(),
+        UntaggedMulti::Alpha { a: 5 }
+    );
+
+    // 7. 4-tuple + i128/u128 JSON round-trip
+    let big = BigIntsAndTuple {
+        quad: (-5, "ok".into(), true, 255),
+        neg_big: i128::MIN,
+        pos_big: u128::MAX,
+    };
+    let big_json = json::to_string(&big).unwrap();
+    assert_eq!(json::from_str::<BigIntsAndTuple>(&big_json).unwrap(), big);
+
+    // 8. Strict TOML datetime validation when feature enabled
+    #[cfg(feature = "toml-datetime")]
+    {
+        let valid = "d = 2024-02-29\nt = 23:59:59.123\ndt = 2024-02-29T12:34:56+08:00\n";
+        let dv: Value = toml::from_str(valid).unwrap();
+        assert!(matches!(dv["d"], Value::Datetime(_)));
+        assert!(matches!(dv["t"], Value::Datetime(_)));
+        assert!(matches!(dv["dt"], Value::Datetime(_)));
+
+        assert!(toml::from_str::<Value>("d = 2023-02-29\n").is_err());
+        assert!(toml::from_str::<Value>("d = 9999-99-99\n").is_err());
+        assert!(toml::from_str::<Value>("t = 25:00:00\n").is_err());
+        assert!(toml::from_str::<Value>("dt = 2024-02-29T12:00:00abc\n").is_err());
+    }
+}

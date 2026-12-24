@@ -9,15 +9,14 @@ exclude = [
 ]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-homepage = "https://github.com/JeffioZ/CandyPack"
 repository = "https://github.com/JeffioZ/CandyPack"
 readme = "README.md"
 keywords = ["serialization", "json", "toml", "reflection", "size"]
 categories = ["encoding", "parser-implementations", "config"]
 
 [workspace.dependencies]
-candypack-derive = { path = "crates/candypack-derive", version = "1.0.1" }
+candypack-derive = { path = "crates/candypack-derive", version = "1.0.2" }

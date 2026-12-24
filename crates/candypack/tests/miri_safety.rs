@@ -215,3 +215,73 @@ fn miri_recursive_and_untagged_and_toml() {
     let v_str = json::to_string(&v).unwrap();
     assert_eq!(json::from_str::<Value>(&v_str).unwrap(), v);
 }
+
+mod failing_custom_str {
+    use candypack::{Error, ErrorKind, Result, Value};
+
+    pub fn pack(s: &str) -> Result<Value> {
+        Ok(Value::Str(s.to_owned()))
+    }
+
+    pub fn unpack(v: Value) -> Result<String> {
+        match v {
+            Value::Str(s) if s != "BOOM" => Ok(s),
+            _ => Err(Error::new(ErrorKind::Custom, "rejected by custom_de")),
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, CandyPack)]
+#[pack(default)]
+struct DefaultWithCustom {
+    items: Vec<String>,
+    #[pack(with = "failing_custom_str")]
+    tag: String,
+    nested: DefaultOverwrite,
+}
+
+#[derive(Debug, PartialEq, CandyPack)]
+struct NonDefaultWithCustom {
+    #[pack(with = "failing_custom_str")]
+    tag: String,
+    rest: String,
+}
+
+#[derive(Debug, PartialEq, CandyPack)]
+#[pack(untagged)]
+enum UntaggedBacktrackMiri {
+    First { a: Vec<String>, count: u32 },
+    Second { b: Vec<String>, label: String },
+}
+
+#[test]
+fn miri_default_mid_field_failure_no_double_drop() {
+    // Previously triggered double-drop UB: `items` enters `write_list` (drops default Vec),
+    // fails on element 1, and outer InitDropGuard dropped `items` a second time.
+    let mid_list_fail = r#"{"items":["allocated", 123]}"#;
+    assert!(json::from_str::<DefaultWithCustom>(mid_list_fail).is_err());
+
+    // Previously triggered double-drop UB: `custom_de` dropped default `tag` then returned Err.
+    let custom_fail = r#"{"items":["ok"],"tag":"BOOM"}"#;
+    assert!(json::from_str::<DefaultWithCustom>(custom_fail).is_err());
+
+    // Nested `#[pack(default)]` struct failing mid-list.
+    let nested_fail = r#"{"nested":{"v1":["ok", 999]}}"#;
+    assert!(json::from_str::<DefaultWithCustom>(nested_fail).is_err());
+
+    // Non-Default struct with duplicate key + failing custom_de on second occurrence.
+    let dup_custom_fail = r#"{"tag":"first","tag":"BOOM","rest":"ok"}"#;
+    assert!(json::from_str::<NonDefaultWithCustom>(dup_custom_fail).is_err());
+
+    // Untagged enum backtracking with heap-allocated fields.
+    let second = r#"{"b":["x","y"],"label":"matched"}"#;
+    assert_eq!(
+        json::from_str::<UntaggedBacktrackMiri>(second).unwrap(),
+        UntaggedBacktrackMiri::Second {
+            b: vec!["x".into(), "y".into()],
+            label: "matched".into(),
+        }
+    );
+    let neither = r#"{"c":"nope"}"#;
+    assert!(json::from_str::<UntaggedBacktrackMiri>(neither).is_err());
+}

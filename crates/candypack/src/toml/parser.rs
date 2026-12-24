@@ -849,36 +849,120 @@ fn looks_like_date(s: &str) -> bool {
 }
 
 #[cfg(feature = "toml-datetime")]
+fn parse_2digits(b: &[u8]) -> Option<u8> {
+    if b.len() == 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit() {
+        Some((b[0] - b'0') * 10 + (b[1] - b'0'))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "toml-datetime")]
+fn is_valid_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !b[0..4].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let year: u16 = match s[0..4].parse() {
+        Ok(y) => y,
+        Err(_) => return false,
+    };
+    let (Some(month), Some(day)) = (parse_2digits(&b[5..7]), parse_2digits(&b[8..10])) else {
+        return false;
+    };
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
+}
+
+#[cfg(feature = "toml-datetime")]
+fn parse_time_prefix(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    if b.len() < 8 || b[2] != b':' || b[5] != b':' {
+        return None;
+    }
+    let (Some(h), Some(m), Some(sec)) = (
+        parse_2digits(&b[0..2]),
+        parse_2digits(&b[3..5]),
+        parse_2digits(&b[6..8]),
+    ) else {
+        return None;
+    };
+    if h > 23 || m > 59 || sec > 60 {
+        return None;
+    }
+    let mut i = 8;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return None;
+        }
+    }
+    Some(&s[i..])
+}
+
+#[cfg(feature = "toml-datetime")]
+fn is_valid_offset(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b == b"Z" || b == b"z" {
+        return true;
+    }
+    if b.len() == 6 && matches!(b[0], b'+' | b'-') && b[3] == b':' {
+        if let (Some(h), Some(m)) = (parse_2digits(&b[1..3]), parse_2digits(&b[4..6])) {
+            return h <= 23 && m <= 59;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "toml-datetime")]
 fn parse_datetime(s: &str) -> Option<crate::value::Datetime> {
     use crate::value::{Datetime, DatetimeKind};
-    let b = s.as_bytes();
-    if looks_like_date(s) {
+    if is_valid_date(s) {
         return Some(Datetime {
             raw: s.to_string(),
             kind: DatetimeKind::LocalDate,
         });
     }
-    if b.len() >= 8 && b[2] == b':' && b[5] == b':' && b[0..2].iter().all(u8::is_ascii_digit) {
-        return Some(Datetime {
-            raw: s.to_string(),
-            kind: DatetimeKind::LocalTime,
-        });
+    if let Some(rem) = parse_time_prefix(s) {
+        if rem.is_empty() {
+            return Some(Datetime {
+                raw: s.to_string(),
+                kind: DatetimeKind::LocalTime,
+            });
+        }
     }
-    if b.len() >= 19
-        && looks_like_date(&s[..10])
-        && matches!(b[10], b'T' | b't' | b' ')
-        && b[13] == b':'
-        && b[16] == b':'
-    {
-        let has_offset = s[19..].contains(['Z', 'z', '+', '-']);
-        return Some(Datetime {
-            raw: s.to_string(),
-            kind: if has_offset {
-                DatetimeKind::OffsetDateTime
-            } else {
-                DatetimeKind::LocalDateTime
-            },
-        });
+    let b = s.as_bytes();
+    if b.len() >= 19 && is_valid_date(&s[..10]) && matches!(b[10], b'T' | b't' | b' ') {
+        if let Some(rem) = parse_time_prefix(&s[11..]) {
+            if rem.is_empty() {
+                return Some(Datetime {
+                    raw: s.to_string(),
+                    kind: DatetimeKind::LocalDateTime,
+                });
+            }
+            if is_valid_offset(rem) {
+                return Some(Datetime {
+                    raw: s.to_string(),
+                    kind: DatetimeKind::OffsetDateTime,
+                });
+            }
+        }
     }
     None
 }

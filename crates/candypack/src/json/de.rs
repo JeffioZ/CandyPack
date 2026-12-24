@@ -107,6 +107,8 @@ fn parse_into_slot(cur: &mut Cursor<'_>, slot: Slot<'_>, depth: usize) -> Result
         b'-' | b'0'..=b'9' => match parse_number(cur)? {
             JsonNum::Int(i) => slot.write_i64(i).map_err(|e| e.with_pos(line, col)),
             JsonNum::Uint(u) => slot.write_u64(u).map_err(|e| e.with_pos(line, col)),
+            JsonNum::I128(i) => slot.write_i128(i).map_err(|e| e.with_pos(line, col)),
+            JsonNum::U128(u) => slot.write_u128(u).map_err(|e| e.with_pos(line, col)),
             JsonNum::Float(f) => slot.write_f64(f).map_err(|e| e.with_pos(line, col)),
         },
         b'[' => parse_array_into_slot(cur, slot, depth + 1),
@@ -309,6 +311,8 @@ pub(crate) fn parse_value(cur: &mut Cursor<'_>, depth: usize) -> Result<Value> {
         b'-' | b'0'..=b'9' => match parse_number(cur)? {
             JsonNum::Int(i) => Ok(Value::Int(i)),
             JsonNum::Uint(u) => Ok(Value::Uint(u)),
+            JsonNum::I128(i) => Ok(Value::Float(i as f64)),
+            JsonNum::U128(u) => Ok(Value::Float(u as f64)),
             JsonNum::Float(f) => Ok(Value::Float(f)),
         },
         b'[' => {
@@ -364,8 +368,106 @@ pub(crate) fn parse_value(cur: &mut Cursor<'_>, depth: usize) -> Result<Value> {
 }
 
 fn skip_value(cur: &mut Cursor<'_>, depth: usize) -> Result<()> {
-    let _ = parse_value(cur, depth)?;
-    Ok(())
+    check_depth(depth)?;
+    skip_ws(cur);
+    let b = cur.peek().ok_or_else(|| cur.eof_err())?;
+    match b {
+        b'n' => expect_lit(cur, b"null"),
+        b't' => expect_lit(cur, b"true"),
+        b'f' => expect_lit(cur, b"false"),
+        b'"' => skip_string(cur),
+        b'-' | b'0'..=b'9' => {
+            let _ = parse_number(cur)?;
+            Ok(())
+        }
+        b'[' => {
+            cur.advance(1);
+            skip_ws(cur);
+            if cur.peek() == Some(b']') {
+                cur.advance(1);
+                return Ok(());
+            }
+            loop {
+                skip_value(cur, depth + 1)?;
+                skip_ws(cur);
+                match cur.bump() {
+                    Some(b',') => skip_ws(cur),
+                    Some(b']') => return Ok(()),
+                    Some(_) => return Err(cur.syntax_err("expected `,` or `]` in JSON array")),
+                    None => return Err(cur.eof_err()),
+                }
+            }
+        }
+        b'{' => {
+            cur.advance(1);
+            skip_ws(cur);
+            if cur.peek() == Some(b'}') {
+                cur.advance(1);
+                return Ok(());
+            }
+            loop {
+                skip_ws(cur);
+                if cur.peek() != Some(b'"') {
+                    return Err(cur.syntax_err("expected string key in JSON object"));
+                }
+                skip_string(cur)?;
+                skip_ws(cur);
+                if cur.bump() != Some(b':') {
+                    return Err(cur.syntax_err("expected `:` after JSON key"));
+                }
+                skip_value(cur, depth + 1)?;
+                skip_ws(cur);
+                match cur.bump() {
+                    Some(b',') => skip_ws(cur),
+                    Some(b'}') => return Ok(()),
+                    Some(_) => return Err(cur.syntax_err("expected `,` or `}` in JSON object")),
+                    None => return Err(cur.eof_err()),
+                }
+            }
+        }
+        _ => Err(cur.syntax_err("unexpected character in JSON")),
+    }
+}
+
+fn skip_string(cur: &mut Cursor<'_>) -> Result<()> {
+    if cur.bump() != Some(b'"') {
+        return Err(cur.syntax_err("expected `\"`"));
+    }
+    loop {
+        let b = cur.bump().ok_or_else(|| cur.eof_err())?;
+        match b {
+            b'"' => return Ok(()),
+            0x00..=0x1F => {
+                return Err(cur.syntax_err("unescaped control character in JSON string"));
+            }
+            b'\\' => {
+                let esc = cur.bump().ok_or_else(|| cur.eof_err())?;
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => {
+                        let code = parse_hex(cur, 4)?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if cur.bump() != Some(b'\\') || cur.bump() != Some(b'u') {
+                                return Err(
+                                    cur.syntax_err("missing low surrogate in UTF-16 escape")
+                                );
+                            }
+                            let low = parse_hex(cur, 4)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(
+                                    cur.syntax_err("invalid low surrogate in UTF-16 escape")
+                                );
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(cur.syntax_err("lone low surrogate in JSON string"));
+                        }
+                    }
+                    _ => return Err(cur.syntax_err("invalid escape sequence in JSON string")),
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn expect_lit(cur: &mut Cursor<'_>, lit: &[u8]) -> Result<()> {
@@ -466,6 +568,8 @@ fn parse_string<'a>(cur: &mut Cursor<'a>) -> Result<Cow<'a, str>> {
 enum JsonNum {
     Int(i64),
     Uint(u64),
+    I128(i128),
+    U128(u128),
     Float(f64),
 }
 
@@ -522,10 +626,15 @@ fn parse_number(cur: &mut Cursor<'_>) -> Result<JsonNum> {
             if let Ok(i) = slice.parse::<i64>() {
                 return Ok(JsonNum::Int(i));
             }
+            if let Ok(i) = slice.parse::<i128>() {
+                return Ok(JsonNum::I128(i));
+            }
         } else if let Ok(i) = slice.parse::<i64>() {
             return Ok(JsonNum::Int(i));
         } else if let Ok(u) = slice.parse::<u64>() {
             return Ok(JsonNum::Uint(u));
+        } else if let Ok(u) = slice.parse::<u128>() {
+            return Ok(JsonNum::U128(u));
         }
     }
     let f = slice

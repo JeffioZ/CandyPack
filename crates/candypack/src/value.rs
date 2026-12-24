@@ -335,6 +335,18 @@ macro_rules! json {
 #[macro_export]
 macro_rules! __json_array {
     ($arr:ident;) => {};
+    ($arr:ident; null $(, $($rest:tt)*)?) => {
+        $arr.push($crate::Value::Null);
+        $($crate::__json_array!($arr; $($rest)*);)?
+    };
+    ($arr:ident; { $($sub:tt)* } $(, $($rest:tt)*)?) => {
+        $arr.push($crate::json!({ $($sub)* }));
+        $($crate::__json_array!($arr; $($rest)*);)?
+    };
+    ($arr:ident; [ $($sub:tt)* ] $(, $($rest:tt)*)?) => {
+        $arr.push($crate::json!([ $($sub)* ]));
+        $($crate::__json_array!($arr; $($rest)*);)?
+    };
     ($arr:ident; $elem:expr $(, $($rest:tt)*)?) => {
         $arr.push($crate::json!($elem));
         $($crate::__json_array!($arr; $($rest)*);)?
@@ -345,6 +357,10 @@ macro_rules! __json_array {
 #[macro_export]
 macro_rules! __json_object {
     ($map:ident;) => {};
+    ($map:ident; $key:tt : null $(, $($rest:tt)*)?) => {
+        $map.insert(::std::string::String::from($key), $crate::Value::Null);
+        $($crate::__json_object!($map; $($rest)*);)?
+    };
     ($map:ident; $key:tt : { $($sub:tt)* } $(, $($rest:tt)*)?) => {
         $map.insert(::std::string::String::from($key), $crate::json!({ $($sub)* }));
         $($crate::__json_object!($map; $($rest)*);)?

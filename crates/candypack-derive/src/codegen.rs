@@ -45,6 +45,11 @@ pub(crate) fn generate(item: &Item, do_pack: bool, do_unpack: bool) -> Result<St
                 out,
                 "impl{impl_gen} ::candypack::reflect::Reflect for {name}{ty_gen} {where_reflect} {{
     const DESC: &'static ::candypack::reflect::TypeDesc = const {{
+        assert!(
+            ::core::mem::offset_of!(Self, 0) == 0
+                && ::core::mem::size_of::<Self>() == ::core::mem::size_of::<{inner_ty}>()
+                && ::core::mem::align_of::<Self>() == ::core::mem::align_of::<{inner_ty}>()
+        );
         &::candypack::reflect::TypeDesc {{
             name: \"{name}\",
             size: ::core::mem::size_of::<Self>(),
@@ -65,6 +70,7 @@ pub(crate) fn generate(item: &Item, do_pack: bool, do_unpack: bool) -> Result<St
                     return Err("`#[pack(transparent)]` requires a single-field struct".to_string());
                 }
                 let inner_ty = &fields[0].ty;
+                let field_ident = fields[0].ident.as_deref().unwrap();
                 let def_fn = if item.attrs.default {
                     "Some(::candypack::reflect::default_erased::<Self>)"
                 } else {
@@ -74,6 +80,11 @@ pub(crate) fn generate(item: &Item, do_pack: bool, do_unpack: bool) -> Result<St
                     out,
                     "impl{impl_gen} ::candypack::reflect::Reflect for {name}{ty_gen} {where_reflect} {{
     const DESC: &'static ::candypack::reflect::TypeDesc = const {{
+        assert!(
+            ::core::mem::offset_of!(Self, {field_ident}) == 0
+                && ::core::mem::size_of::<Self>() == ::core::mem::size_of::<{inner_ty}>()
+                && ::core::mem::align_of::<Self>() == ::core::mem::align_of::<{inner_ty}>()
+        );
         &::candypack::reflect::TypeDesc {{
             name: \"{name}\",
             size: ::core::mem::size_of::<Self>(),
@@ -219,30 +230,35 @@ fn gen_struct_impl(
                 .join(", ")
         );
         let ty = &f.ty;
+        let turbo = if item.generics.is_empty() {
+            String::new()
+        } else {
+            format!("::{ty_gen}")
+        };
         let default_fn_code = if let Some(ref df) = f.attrs.default_fn {
             format!(
-                "Some({{ unsafe fn _def{idx}(p: ::candypack::reflect::PtrUninit<'_>) {{ let _ = p.write::<{ty}>({df}()); }} _def{idx} }})"
+                "Some({{ unsafe fn _def{idx}{impl_gen}(p: ::candypack::reflect::PtrUninit<'_>) {where_reflect} {{ let _ = p.write::<{ty}>({df}()); }} _def{idx}{turbo} }})"
             )
         } else {
             "None".to_string()
         };
         let skip_if_code = if do_pack && let Some(ref sf) = f.attrs.skip_ser_if {
             format!(
-                "Some({{ unsafe fn _skip{idx}(p: ::candypack::reflect::PtrConst<'_>) -> bool {{ {sf}(p.as_ref::<{ty}>()) }} _skip{idx} }})"
+                "Some({{ unsafe fn _skip{idx}{impl_gen}(p: ::candypack::reflect::PtrConst<'_>) -> bool {where_reflect} {{ {sf}(p.as_ref::<{ty}>()) }} _skip{idx}{turbo} }})"
             )
         } else {
             "None".to_string()
         };
         let custom_ser_code = if do_pack && let Some(ref wm) = f.attrs.with {
             format!(
-                "Some({{ unsafe fn _cser{idx}(p: ::candypack::reflect::PtrConst<'_>) -> ::candypack::Result<::candypack::Value> {{ {wm}::pack(p.as_ref::<{ty}>()) }} _cser{idx} }})"
+                "Some({{ unsafe fn _cser{idx}{impl_gen}(p: ::candypack::reflect::PtrConst<'_>) -> ::candypack::Result<::candypack::Value> {where_reflect} {{ {wm}::pack(p.as_ref::<{ty}>()) }} _cser{idx}{turbo} }})"
             )
         } else {
             "None".to_string()
         };
         let custom_de_code = if do_unpack && let Some(ref wm) = f.attrs.with {
             format!(
-                "Some({{ unsafe fn _cde{idx}(v: ::candypack::Value, p: ::candypack::reflect::PtrUninit<'_>) -> ::candypack::Result<()> {{ let val: {ty} = {wm}::unpack(v)?; let _ = p.write(val); Ok(()) }} _cde{idx} }})"
+                "Some({{ unsafe fn _cde{idx}{impl_gen}(v: ::candypack::Value, p: ::candypack::reflect::PtrUninit<'_>) -> ::candypack::Result<()> {where_reflect} {{ let val: {ty} = {wm}::unpack(v)?; let _ = p.write(val); Ok(()) }} _cde{idx}{turbo} }})"
             )
         } else {
             "None".to_string()
@@ -385,17 +401,21 @@ fn gen_enum_impl(
         .unwrap();
 
         let vident = &v.ident;
-        let enum_ty = format!("{}{ty_gen}", item.name);
+        let enum_path = if item.generics.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{}::{ty_gen}", item.name)
+        };
         match &v.fields {
             VariantFields::Unit => {
                 writeln!(
                     pack_arms,
-                    "                {enum_ty}::{vident} => Ok(({idx}, ::candypack::Value::Null)),"
+                    "                {enum_path}::{vident} => Ok(({idx}, ::candypack::Value::Null)),"
                 )
                 .unwrap();
                 writeln!(
                     unpack_arms,
-                    "                {idx} => {{ let _ = _out.write({enum_ty}::{vident}); Ok(()) }}"
+                    "                {idx} => {{ let _ = _out.write({enum_path}::{vident}); Ok(()) }}"
                 )
                 .unwrap();
             }
@@ -403,12 +423,12 @@ fn gen_enum_impl(
                 let ty = &fs[0].ty;
                 writeln!(
                     pack_arms,
-                    "                {enum_ty}::{vident}(_v0) => Ok(({idx}, ::candypack::Value::from_typed(_v0)?)),"
+                    "                {enum_path}::{vident}(_v0) => Ok(({idx}, ::candypack::reflect::__peek_to_value(_v0)?)),"
                 )
                 .unwrap();
                 writeln!(
                     unpack_arms,
-                    "                {idx} => {{ let _v0: {ty} = _payload.into_typed()?; let _ = _out.write({enum_ty}::{vident}(_v0)); Ok(()) }}"
+                    "                {idx} => {{ let _v0: {ty} = ::candypack::reflect::__value_to_typed(_payload)?; let _ = _out.write({enum_path}::{vident}(_v0)); Ok(()) }}"
                 )
                 .unwrap();
             }
@@ -418,26 +438,26 @@ fn gen_enum_impl(
                     .collect::<Vec<_>>()
                     .join(", ");
                 let pushes = (0..fs.len())
-                    .map(|k| format!("_arr.push(::candypack::Value::from_typed(_v{k})?);"))
+                    .map(|k| format!("_arr.push(::candypack::reflect::__peek_to_value(_v{k})?);"))
                     .collect::<Vec<_>>()
                     .join(" ");
                 writeln!(
                     pack_arms,
-                    "                {enum_ty}::{vident}({bindings}) => {{ let mut _arr = ::std::vec::Vec::new(); {pushes} Ok(({idx}, ::candypack::Value::Array(_arr))) }}"
+                    "                {enum_path}::{vident}({bindings}) => {{ let mut _arr = ::std::vec::Vec::new(); {pushes} Ok(({idx}, ::candypack::Value::Array(_arr))) }}"
                 )
                 .unwrap();
                 let mut pops = String::new();
                 for (k, f) in fs.iter().enumerate() {
                     write!(
                         pops,
-                        "let _v{k}: {} = _it.next().ok_or_else(|| ::candypack::Error::new(::candypack::ErrorKind::TypeMismatch, \"tuple variant length mismatch\"))?.into_typed()?; ",
+                        "let _v{k}: {} = ::candypack::reflect::__value_to_typed(_it.next().ok_or_else(|| ::candypack::Error::new(::candypack::ErrorKind::TypeMismatch, \"tuple variant length mismatch\"))?)?; ",
                         f.ty
                     )
                     .unwrap();
                 }
                 writeln!(
                     unpack_arms,
-                    "                {idx} => {{ let ::candypack::Value::Array(_arr) = _payload else {{ return Err(::candypack::Error::new(::candypack::ErrorKind::TypeMismatch, \"expected array for tuple variant\")); }}; let mut _it = _arr.into_iter(); {pops} let _ = _out.write({enum_ty}::{vident}({bindings})); Ok(()) }}"
+                    "                {idx} => {{ let ::candypack::Value::Array(_arr) = _payload else {{ return Err(::candypack::Error::new(::candypack::ErrorKind::TypeMismatch, \"expected array for tuple variant\")); }}; let mut _it = _arr.into_iter(); {pops} let _ = _out.write({enum_path}::{vident}({bindings})); Ok(()) }}"
                 )
                 .unwrap();
             }
@@ -451,45 +471,80 @@ fn gen_enum_impl(
                 let mut reads = String::new();
                 for f in fs {
                     let fid = f.ident.as_deref().unwrap();
-                    let fname = f.attrs.rename.as_deref().unwrap_or(strip_raw_ident(fid));
-                    write!(
-                        inserts,
-                        "_tbl.insert(::std::string::String::from(\"{}\"), ::candypack::Value::from_typed({fid})?); ",
-                        escape_rust(fname)
-                    )
-                    .unwrap();
-                    let ty = &f.ty;
-                    if let Some(ref df) = f.attrs.default_fn {
-                        write!(
-                            reads,
-                            "let {fid}: {ty} = match _tbl.remove(\"{fname}\") {{ Some(_v) => _v.into_typed()?, None => {df}() }}; ",
-                            fname = escape_rust(fname)
-                        )
-                        .unwrap();
-                    } else if f.attrs.default {
-                        write!(
-                            reads,
-                            "let {fid}: {ty} = match _tbl.remove(\"{fname}\") {{ Some(_v) => _v.into_typed()?, None => ::core::default::Default::default() }}; ",
-                            fname = escape_rust(fname)
-                        )
-                        .unwrap();
+                    let raw_fname = strip_raw_ident(fid);
+                    let fname_owned = if let Some(ref r) = f.attrs.rename {
+                        r.clone()
+                    } else if let Some(ref rule) = item.attrs.rename_all {
+                        apply_rename_all(raw_fname, rule)?
                     } else {
-                        write!(
-                            reads,
-                            "let {fid}: {ty} = _tbl.remove(\"{fname}\").ok_or_else(|| ::candypack::Error::new(::candypack::ErrorKind::MissingField, \"missing field `{fname}`\"))?.into_typed()?; ",
-                            fname = escape_rust(fname)
-                        )
-                        .unwrap();
+                        raw_fname.to_string()
+                    };
+                    let fname = escape_rust(&fname_owned);
+                    if !f.attrs.skip_ser {
+                        if let Some(ref sf) = f.attrs.skip_ser_if {
+                            write!(
+                                inserts,
+                                "if !{sf}({fid}) {{ _tbl.insert(::std::string::String::from(\"{fname}\"), ::candypack::reflect::__peek_to_value({fid})?); }} "
+                            )
+                            .unwrap();
+                        } else {
+                            write!(
+                                inserts,
+                                "_tbl.insert(::std::string::String::from(\"{fname}\"), ::candypack::reflect::__peek_to_value({fid})?); "
+                            )
+                            .unwrap();
+                        }
+                    }
+                    let ty = &f.ty;
+                    if f.attrs.skip_de {
+                        if let Some(ref df) = f.attrs.default_fn {
+                            write!(reads, "let {fid}: {ty} = {df}(); ").unwrap();
+                        } else {
+                            write!(
+                                reads,
+                                "let {fid}: {ty} = ::core::default::Default::default(); "
+                            )
+                            .unwrap();
+                        }
+                    } else {
+                        let mut lookup = format!("_tbl.remove(\"{fname}\")");
+                        for alias in &f.attrs.aliases {
+                            write!(
+                                lookup,
+                                ".or_else(|| _tbl.remove(\"{}\"))",
+                                escape_rust(alias)
+                            )
+                            .unwrap();
+                        }
+                        if let Some(ref df) = f.attrs.default_fn {
+                            write!(
+                                reads,
+                                "let {fid}: {ty} = match {lookup} {{ Some(_v) => ::candypack::reflect::__value_to_typed(_v)?, None => {df}() }}; "
+                            )
+                            .unwrap();
+                        } else if f.attrs.default {
+                            write!(
+                                reads,
+                                "let {fid}: {ty} = match {lookup} {{ Some(_v) => ::candypack::reflect::__value_to_typed(_v)?, None => ::core::default::Default::default() }}; "
+                            )
+                            .unwrap();
+                        } else {
+                            write!(
+                                reads,
+                                "let {fid}: {ty} = match {lookup} {{ Some(_v) => ::candypack::reflect::__value_to_typed(_v)?, None => ::candypack::reflect::__missing_field_or_none(\"{fname}\")? }}; "
+                            )
+                            .unwrap();
+                        }
                     }
                 }
                 writeln!(
                     pack_arms,
-                    "                {enum_ty}::{vident} {{ {bindings} }} => {{ let mut _tbl = ::candypack::Table::new(); {inserts} Ok(({idx}, ::candypack::Value::Table(_tbl))) }}"
+                    "                {enum_path}::{vident} {{ {bindings} }} => {{ let mut _tbl = ::candypack::Table::new(); {inserts} Ok(({idx}, ::candypack::Value::Table(_tbl))) }}"
                 )
                 .unwrap();
                 writeln!(
                     unpack_arms,
-                    "                {idx} => {{ let ::candypack::Value::Table(mut _tbl) = _payload else {{ return Err(::candypack::Error::new(::candypack::ErrorKind::TypeMismatch, \"expected table for struct variant\")); }}; {reads} let _ = _out.write({enum_ty}::{vident} {{ {bindings} }}); Ok(()) }}"
+                    "                {idx} => {{ let ::candypack::Value::Table(mut _tbl) = _payload else {{ return Err(::candypack::Error::new(::candypack::ErrorKind::TypeMismatch, \"expected table for struct variant\")); }}; {reads} let _ = _out.write({enum_path}::{vident} {{ {bindings} }}); Ok(()) }}"
                 )
                 .unwrap();
             }
@@ -503,6 +558,11 @@ fn gen_enum_impl(
     };
 
     let enum_ty = format!("{}{ty_gen}", item.name);
+    let turbo = if item.generics.is_empty() {
+        String::new()
+    } else {
+        format!("::{ty_gen}")
+    };
     let pack_fn = if do_pack {
         format!(
             "Some({{
@@ -510,9 +570,8 @@ fn gen_enum_impl(
                     match p.as_ref::<{enum_ty}>() {{
 {pack_arms}                    }}
                 }}
-                _pack_var::<{}>
-            }})",
-            item.generics.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ")
+                _pack_var{turbo}
+            }})"
         )
     } else {
         "None".to_string()
@@ -526,9 +585,8 @@ fn gen_enum_impl(
 {unpack_arms}                        _ => Err(::candypack::Error::new(::candypack::ErrorKind::UnknownVariant, \"invalid variant index\")),
                     }}
                 }}
-                _unpack_var::<{}>
-            }})",
-            item.generics.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ")
+                _unpack_var{turbo}
+            }})"
         )
     } else {
         "None".to_string()

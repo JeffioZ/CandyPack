@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "json", feature = "toml"))]
 use crate::error::{Error, ErrorKind, Result};
 
 /// Maximum nesting depth allowed when parsing JSON or TOML to prevent stack overflow.
+#[cfg(any(feature = "json", feature = "toml"))]
 pub const MAX_DEPTH: usize = 128;
 
 /// Byte cursor over a UTF-8 string slice with lazy line/column computation.
+#[cfg(any(feature = "json", feature = "toml"))]
 #[derive(Clone, Copy)]
 pub(crate) struct Cursor<'a> {
     src: &'a str,
@@ -13,6 +16,7 @@ pub(crate) struct Cursor<'a> {
     pos: usize,
 }
 
+#[cfg(any(feature = "json", feature = "toml"))]
 impl<'a> Cursor<'a> {
     #[inline]
     pub fn new(src: &'a str) -> Self {
@@ -104,6 +108,7 @@ impl<'a> Cursor<'a> {
 }
 
 /// Parses 4 or 8 hex digits into a `u32`.
+#[cfg(any(feature = "json", feature = "toml"))]
 pub(crate) fn parse_hex(cur: &mut Cursor<'_>, digits: usize) -> Result<u32> {
     let mut val = 0u32;
     for _ in 0..digits {
@@ -120,6 +125,7 @@ pub(crate) fn parse_hex(cur: &mut Cursor<'_>, digits: usize) -> Result<u32> {
 }
 
 /// Writes a JSON/TOML-escaped quoted string into `out`.
+#[cfg(any(feature = "json", feature = "toml"))]
 pub(crate) fn write_escaped_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
@@ -131,7 +137,7 @@ pub(crate) fn write_escaped_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if (c as u32) < 0x20 || c as u32 == 0x7F => {
                 use std::fmt::Write;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
@@ -142,6 +148,7 @@ pub(crate) fn write_escaped_str(out: &mut String, s: &str) {
 }
 
 /// Checks recursion depth against `MAX_DEPTH`.
+#[cfg(any(feature = "json", feature = "toml"))]
 #[inline]
 pub(crate) fn check_depth(depth: usize) -> Result<()> {
     if depth > MAX_DEPTH {
@@ -155,6 +162,7 @@ pub(crate) fn check_depth(depth: usize) -> Result<()> {
 }
 
 /// Formats a finite `f64` for JSON (rejects NaN/Inf).
+#[cfg(feature = "json")]
 pub(crate) fn write_json_f64(out: &mut String, v: f64) -> Result<()> {
     if !v.is_finite() {
         return Err(Error::new(

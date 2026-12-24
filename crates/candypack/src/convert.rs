@@ -183,13 +183,15 @@ pub(crate) fn write_value_to_slot(val: Value, slot: Slot<'_>) -> Result<()> {
         TypeKind::Value => return slot.write_value(val),
         TypeKind::Newtype(_) => return write_value_to_slot(val, slot.into_newtype()?),
         TypeKind::Boxed(_) => {
-            return slot.write_box(|inner| write_value_to_slot(val.clone(), inner));
+            let mut val = Some(val);
+            return slot.write_box(|inner| write_value_to_slot(val.take().unwrap(), inner));
         }
         TypeKind::Option(_) => {
             return if val.is_null() {
                 slot.write_none()
             } else {
-                slot.write_some(|inner| write_value_to_slot(val.clone(), inner))
+                let mut val = Some(val);
+                slot.write_some(|inner| write_value_to_slot(val.take().unwrap(), inner))
             };
         }
         _ => {}
@@ -446,27 +448,20 @@ fn write_enum_from_value(val: Value, ed: &'static EnumDesc, slot: Slot<'_>) -> R
             let payload = tbl.remove(content).unwrap_or(Value::Null);
             slot.write_enum_variant(idx, payload)
         }
-        EnumTagging::Untagged => {
-            for (idx, var) in ed.variants.iter().enumerate() {
-                if var.skip {
-                    continue;
-                }
-                let shape_ok = match (&val, var.kind) {
-                    (Value::Null, VariantKind::Unit) => true,
-                    (Value::Table(_), VariantKind::Struct(_)) => true,
-                    (Value::Array(_), VariantKind::Tuple(_)) => true,
-                    (v, VariantKind::Newtype(inner)) => value_matches_kind(v, &inner().kind),
-                    _ => false,
-                };
-                if shape_ok {
-                    return slot.write_enum_variant(idx, val);
-                }
+        EnumTagging::Untagged => slot.write_enum_untagged(|idx| {
+            let var = &ed.variants[idx];
+            if var.skip {
+                return None;
             }
-            Err(Error::new(
-                ErrorKind::TypeMismatch,
-                "data did not match any variant of untagged enum",
-            ))
-        }
+            let shape_ok = match (&val, var.kind) {
+                (Value::Null, VariantKind::Unit) => true,
+                (Value::Table(_), VariantKind::Struct(_)) => true,
+                (Value::Array(_), VariantKind::Tuple(_)) => true,
+                (v, VariantKind::Newtype(inner)) => value_matches_kind(v, &inner().kind),
+                _ => false,
+            };
+            shape_ok.then(|| val.clone())
+        }),
     }
 }
 
@@ -507,6 +502,8 @@ fn value_matches_kind(val: &Value, kind: &TypeKind) -> bool {
                 matches!(val, Value::Table(_))
             }
         }
-        TypeKind::Enum(_) => matches!(val, Value::Str(_) | Value::Table(_)),
+        TypeKind::Enum(ed) => {
+            ed.tagging == EnumTagging::Untagged || matches!(val, Value::Str(_) | Value::Table(_))
+        }
     }
 }
